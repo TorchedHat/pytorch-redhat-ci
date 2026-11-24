@@ -111,7 +111,8 @@ WORKDIR /pytorch
 RUN source /miniconda/etc/profile.d/conda.sh && \
     conda activate ${CONDA_ENV} && \
     conda install -y -c conda-forge libstdcxx-ng && \
-    pip install -r .ci/docker/requirements-ci.txt && \
+    pip install -r .ci/docker/requirements-ci.txt "redis==8.1.0" && \
+    python -bb -c "import redis; print(f'redis={redis.__version__}')" && \
     pip install --group dev && \
     pip install mkl-static mkl-include && \
     export CMAKE_PREFIX_PATH="${CONDA_PREFIX:-'$(dirname $(which conda))/../'}:${CMAKE_PREFIX_PATH}" && \

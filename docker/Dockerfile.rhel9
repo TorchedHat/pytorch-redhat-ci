@@ -191,7 +191,8 @@ RUN source /miniconda/etc/profile.d/conda.sh && \
     conda install -y -c conda-forge libstdcxx-ng && \
     export TORCH_CUDA_ARCH_LIST=$(grep TORCH_CUDA_ARCH_LIST /etc/environment | cut -d= -f2) && \
     echo "Building with TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST}" && \
-    pip install -r .ci/docker/requirements-ci.txt && \
+    pip install -r .ci/docker/requirements-ci.txt "redis==8.1.0" && \
+    python -bb -c "import redis; print(f'redis={redis.__version__}')" && \
     pip install --group dev && \
     pip install mkl-static mkl-include && \
     .ci/docker/common/install_magma_conda.sh $(echo ${CUDA_VERSION} | sed 's/-/./g') && \
