@@ -20,6 +20,16 @@ on:
           - cuda
           - cpu-build-only
           - cuda-build-only
+      test_categories:
+        description: "Select CUDA test categories to run"
+        required: false
+        type: choice
+        default: "all"
+        options:
+          - all
+          - inductor
+          - sgpu
+          - mgpu
       no_cache:
         description: "Force podman --no-cache rebuild for this manual run (sccache still applies to CUDA)"
         required: false
@@ -32,7 +42,7 @@ on:
         default: true
 
 run-name: >-
-  [Nightly] RHEL 9.8 + CUDA 13.2 @ ${{ github.event_name == 'schedule' && 'cron' || inputs.sha && 'manual-' || 'manual' }}${{ inputs.sha && format(' ({0})', inputs.sha) || '' }}${{ inputs.run_scope && inputs.run_scope != 'all' && format(' [{0}]', inputs.run_scope) || '' }}${{ (github.event_name == 'schedule' || inputs.no_cache) && ' [no cache]' || '' }}${{ github.event_name == 'workflow_dispatch' && !inputs.forward_to_hud && ' [HUD off]' || '' }}
+  [Nightly] RHEL 9.8 + CUDA 13.2 @ ${{ github.event_name == 'schedule' && 'cron' || inputs.sha && 'manual-' || 'manual' }}${{ inputs.sha && format(' ({0})', inputs.sha) || '' }}${{ inputs.run_scope && inputs.run_scope != 'all' && format(' [{0}]', inputs.run_scope) || '' }}${{ inputs.test_categories && inputs.test_categories != 'all' && format(' [{0}]', inputs.test_categories) || '' }}${{ (github.event_name == 'schedule' || inputs.no_cache) && ' [no cache]' || '' }}${{ github.event_name == 'workflow_dispatch' && !inputs.forward_to_hud && ' [HUD off]' || '' }}
 
 env:
   UPSTREAM_REPO: pytorch/pytorch
@@ -764,7 +774,7 @@ jobs:
   inductor-tests:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (inductor, linux.rhel96)"
     needs: [build, determine-cuda-tests]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cuda') }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (github.event_name == 'schedule' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'inductor'))) }}
     runs-on: linux.rhel96
     timeout-minutes: 1440
     env:
@@ -896,7 +906,7 @@ jobs:
   sgpu-tests:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (sgpu, linux.rhel96)"
     needs: [build, determine-cuda-tests, inductor-tests]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cuda') }}
+    if: ${{ always() && !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (needs.inductor-tests.result == 'success' || needs.inductor-tests.result == 'skipped') && (github.event_name == 'schedule' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'sgpu'))) }}
     runs-on: linux.rhel96
     timeout-minutes: 1440
     env:
@@ -1047,7 +1057,7 @@ jobs:
   mgpu-tests:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (mgpu, linux.rhel96)"
     needs: [build, determine-cuda-tests, sgpu-tests]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cuda') }}
+    if: ${{ always() && !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (needs.sgpu-tests.result == 'success' || needs.sgpu-tests.result == 'skipped') && (github.event_name == 'schedule' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'mgpu'))) }}
     runs-on: linux.rhel96
     timeout-minutes: 1440
     env:
