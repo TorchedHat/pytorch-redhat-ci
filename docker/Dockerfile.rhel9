@@ -194,11 +194,11 @@ RUN source /miniconda/etc/profile.d/conda.sh && \
     pip install -r .ci/docker/requirements-ci.txt && \
     pip install --group dev && \
     pip install mkl-static mkl-include && \
-    .ci/docker/common/install_magma_conda.sh $(echo ${CUDA_VERSION} | sed 's/-/./g') && \
     echo "=== Installing triton from pip (latest available version) ===" && \
     pip install --index-url https://download.pytorch.org/whl/test/ triton && \
     echo "=== Triton installed successfully ===" && \
     export CMAKE_PREFIX_PATH="${CONDA_PREFIX:-'$(dirname $(which conda))/../'}:${CMAKE_PREFIX_PATH}" && \
+    export USE_MAGMA=0 && \
     set -o pipefail && \
     .ci/pytorch/build.sh 2>&1 | tee /tmp/pytorch_build.log; \
     BUILD_RC=${PIPESTATUS[0]}; \
