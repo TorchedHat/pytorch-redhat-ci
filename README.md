@@ -36,9 +36,10 @@ pytorch/pytorch
 
 ## Workflows
 
-### `crcr-nightly.yml` — Nightly RHEL 9.8 + CUDA 13.2 Build & Test (Active)
+### `crcr-nightly.yml` — Nightly and Release RHEL 9.8 + CUDA 13.2 Build & Test (Active)
 
-Runs daily at 08:30 UTC via cron, or manually via `workflow_dispatch`.
+Runs daily at 08:30 UTC via cron, manually via `workflow_dispatch`, or from an
+upstream CRCR `release` dispatch.
 
 **Pipeline:** CPU and CUDA builds start in parallel. Their determination and test branches are independent:
 
@@ -69,6 +70,15 @@ The workflow can be triggered manually from the Actions tab.
 | `cuda-build-only` | CUDA build only |
 
 Cron-triggered runs always execute all stages, force `podman --no-cache` for both builds, and forward results to HUD. Manual results are forwarded by default; deselect `forward_to_hud` to keep a validation run out of HUD. The run title displays a non-default scope or cache mode.
+
+#### Release Dispatch
+
+When PyTorch dispatches a `release` event, the workflow requires both the
+release tag and the 40-character source SHA. Before either image build starts,
+it resolves the tag in `pytorch/pytorch` and fails unless it points to that exact
+SHA. Release runs execute the full CPU and CUDA matrix with uncached image
+builds, verify the source checked out in each image, and report the same SHA
+and release tag back to CRCR as `event-type: release`.
 
 #### Build (`linux.rhel96`, 10h timeout)
 - Fetches the two most recent commits from `pytorch/pytorch`'s `nightly` branch
@@ -186,7 +196,10 @@ Currently at **L2** — nightly builds and tests run daily, with results reporte
 
 ### HUD Reporting
 
-Each job in the nightly pipeline sends a `completed` callback to the PyTorch CRCR relay with `event-type: nightly` and `delivery-id` set to the resolved pytorch/pytorch source SHA. The following job names appear on HUD:
+Each job sends a `completed` callback to the PyTorch CRCR relay with
+`delivery-id` set to the verified `pytorch/pytorch` source SHA. Scheduled runs
+use `event-type: nightly`; release dispatches use `event-type: release` and
+include the verified release tag. The following job names appear on HUD:
 
 | Job | HUD `job-name` |
 |-----|----------------|

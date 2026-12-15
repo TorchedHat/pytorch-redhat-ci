@@ -1,8 +1,10 @@
-name: "CRCR Nightly: RHEL 9.8 + CUDA 13.2 Build & Test"
+name: "CRCR RHEL: RHEL 9.8 + CUDA 13.2 Build & Test"
 
 on:
   schedule:
     - cron: "30 8 * * *"  # daily at 08:30 UTC, ~30 min after pytorch/pytorch nightly update
+  repository_dispatch:
+    types: [release]
   workflow_dispatch:
     inputs:
       sha:
@@ -42,7 +44,7 @@ on:
         default: true
 
 run-name: >-
-  [Nightly] RHEL 9.8 + CUDA 13.2 @ ${{ github.event_name == 'schedule' && 'cron' || inputs.sha && 'manual-' || 'manual' }}${{ inputs.sha && format(' ({0})', inputs.sha) || '' }}${{ inputs.run_scope && inputs.run_scope != 'all' && format(' [{0}]', inputs.run_scope) || '' }}${{ inputs.test_categories && inputs.test_categories != 'all' && format(' [{0}]', inputs.test_categories) || '' }}${{ (github.event_name == 'schedule' || inputs.no_cache) && ' [no cache]' || '' }}${{ github.event_name == 'workflow_dispatch' && !inputs.forward_to_hud && ' [HUD off]' || '' }}
+  ${{ github.event_name == 'repository_dispatch' && format('[Release {0}]', github.event.client_payload.release_tag) || '[Nightly]' }} RHEL 9.8 + CUDA 13.2 @ ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.delivery_id || github.event_name == 'schedule' && 'cron' || inputs.sha && format('manual-{0}', inputs.sha) || 'manual' }}${{ inputs.run_scope && inputs.run_scope != 'all' && format(' [{0}]', inputs.run_scope) || '' }}${{ inputs.test_categories && inputs.test_categories != 'all' && format(' [{0}]', inputs.test_categories) || '' }}${{ (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.no_cache) && ' [no cache]' || '' }}${{ github.event_name == 'workflow_dispatch' && !inputs.forward_to_hud && ' [HUD off]' || '' }}
 
 env:
   UPSTREAM_REPO: pytorch/pytorch
@@ -67,20 +69,56 @@ jobs:
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
       prev_sha: ${{ steps.sha.outputs.prev_sha }}
+      event_type: ${{ steps.sha.outputs.event_type }}
+      release_tag: ${{ steps.sha.outputs.release_tag }}
       cuda_image_tag: ${{ steps.sha.outputs.cuda_image_tag }}
       cuda_quay_tag: ${{ steps.sha.outputs.cuda_quay_tag }}
       cpu_image_tag: ${{ steps.sha.outputs.cpu_image_tag }}
       cpu_quay_tag: ${{ steps.sha.outputs.cpu_quay_tag }}
     steps:
-      - name: Fetch source SHAs from nightly branch
+      - name: Resolve source SHA
         id: sha
         env:
           INPUT_SHA: ${{ inputs.sha }}
+          DISPATCHED_SHA: ${{ github.event.client_payload.delivery_id }}
+          DISPATCHED_TAG: ${{ github.event.client_payload.release_tag }}
         run: |
-          if [ -n "$INPUT_SHA" ]; then
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            if ! [[ "$DISPATCHED_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+              echo "::error::Release dispatch did not provide a 40-character PyTorch SHA"
+              exit 1
+            fi
+            if ! [[ "$DISPATCHED_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+              echo "::error::Release dispatch did not provide a supported release tag"
+              exit 1
+            fi
+
+            TAG_REFS=$(git ls-remote https://github.com/${UPSTREAM_REPO}.git "refs/tags/${DISPATCHED_TAG}" "refs/tags/${DISPATCHED_TAG}^{}" || true)
+            TAG_SHA=$(echo "$TAG_REFS" | awk -v tag="$DISPATCHED_TAG" '
+              $2 == "refs/tags/" tag "^{}" { print $1; found = 1; exit }
+              $2 == "refs/tags/" tag { sha = $1 }
+              END { if (!found && sha != "") print sha }
+            ')
+            if [ -z "$TAG_SHA" ]; then
+              echo "::error::Could not resolve ${DISPATCHED_TAG} in ${UPSTREAM_REPO}"
+              exit 1
+            fi
+            if [ "$TAG_SHA" != "$DISPATCHED_SHA" ]; then
+              echo "::error::Release tag ${DISPATCHED_TAG} resolves to ${TAG_SHA}, not ${DISPATCHED_SHA}"
+              exit 1
+            fi
+
+            SOURCE_SHA="$DISPATCHED_SHA"
+            PREV_SOURCE_SHA=""
+            EVENT_TYPE="release"
+            RELEASE_TAG="$DISPATCHED_TAG"
+            echo "Using verified release ${RELEASE_TAG} at ${SOURCE_SHA}"
+          elif [ -n "$INPUT_SHA" ]; then
             echo "Using manually provided SHA: $INPUT_SHA"
             SOURCE_SHA="$INPUT_SHA"
             PREV_SOURCE_SHA=""
+            EVENT_TYPE="nightly"
+            RELEASE_TAG=""
           else
             NIGHTLY_COMMITS=$(curl -fsSL "https://api.github.com/repos/${UPSTREAM_REPO}/commits?sha=${NIGHTLY_BRANCH}&per_page=2" | jq -r '.[].sha')
             NIGHTLY_SHA=$(echo "$NIGHTLY_COMMITS" | head -1)
@@ -107,6 +145,8 @@ jobs:
               echo "::warning::Could not extract previous source SHA; delta selection will use critical suites"
               PREV_SOURCE_SHA=""
             fi
+            EVENT_TYPE="nightly"
+            RELEASE_TAG=""
           fi
 
           echo "Source main SHA (current): $SOURCE_SHA"
@@ -115,6 +155,8 @@ jobs:
 
           echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           echo "prev_sha=$PREV_SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "event_type=$EVENT_TYPE" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
           echo "cuda_image_tag=rhel9_8_cuda13_2-pytorch-nightly:${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
           echo "cuda_quay_tag=${QUAY_REGISTRY}:rhel9_8_pytorch_nightly_main_git${SHORT_SHA}_cuda${CUDA_TAG}" >> "$GITHUB_OUTPUT"
           echo "cpu_image_tag=rhel9_8-pytorch-nightly-cpu:${SOURCE_SHA}" >> "$GITHUB_OUTPUT"
@@ -123,12 +165,14 @@ jobs:
   build:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / build"
     needs: resolve-source
-    if: ${{ github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cuda' || inputs.run_scope == 'cuda-build-only' }}
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.run_scope == 'all' || inputs.run_scope == 'cuda' || inputs.run_scope == 'cuda-build-only' }}
     runs-on: linux.rhel96
     timeout-minutes: 600
     outputs:
       sha: ${{ needs.resolve-source.outputs.sha }}
       prev_sha: ${{ needs.resolve-source.outputs.prev_sha }}
+      event_type: ${{ needs.resolve-source.outputs.event_type }}
+      release_tag: ${{ needs.resolve-source.outputs.release_tag }}
       image_tag: ${{ needs.resolve-source.outputs.cuda_image_tag }}
       quay_tag: ${{ needs.resolve-source.outputs.cuda_quay_tag }}
     steps:
@@ -152,7 +196,7 @@ jobs:
           PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
           SUBSCRIPTION_KEY: ${{ secrets.RHEL_SUBSCRIPTION_ACTIVATION_KEY }}
           SUBSCRIPTION_ORG: ${{ secrets.RHEL_SUBSCRIPTION_ORG_ID }}
-          NO_CACHE: ${{ github.event_name == 'schedule' || inputs.no_cache }}
+          NO_CACHE: ${{ github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.no_cache }}
         run: |
           echo "$SUBSCRIPTION_KEY" > /tmp/sub_key.txt
           echo "$SUBSCRIPTION_ORG" > /tmp/sub_org.txt
@@ -178,6 +222,17 @@ jobs:
 
           rm -f /tmp/sub_key.txt /tmp/sub_org.txt
 
+      - name: Verify built source
+        env:
+          IMAGE_TAG: ${{ needs.resolve-source.outputs.cuda_image_tag }}
+          PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
+        run: |
+          BUILT_SHA=$(podman run --rm --entrypoint bash "${IMAGE_TAG}" -c 'git -C /pytorch rev-parse HEAD')
+          if [ "$BUILT_SHA" != "$PYTORCH_SHA" ]; then
+            echo "::error::Built source SHA ${BUILT_SHA} does not match ${PYTORCH_SHA}"
+            exit 1
+          fi
+
       - name: sccache build statistics
         if: always() && steps.sccache.outputs.volume_arg != ''
         run: |
@@ -201,14 +256,18 @@ jobs:
           IMAGE_TAG: ${{ needs.resolve-source.outputs.cuda_image_tag }}
           QUAY_TAG: ${{ needs.resolve-source.outputs.cuda_quay_tag }}
           PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
+          RELEASE_TAG: ${{ needs.resolve-source.outputs.release_tag }}
           SCCACHE_CACHE_DIR: ${{ steps.sccache.outputs.cache_dir }}
-          NO_CACHE: ${{ github.event_name == 'schedule' || inputs.no_cache }}
+          NO_CACHE: ${{ github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.no_cache }}
         run: |
-          echo "## CRCR Nightly: RHEL 9.8 + CUDA 13.2 — Build" >> $GITHUB_STEP_SUMMARY
+          echo "## CRCR RHEL: RHEL 9.8 + CUDA 13.2 — Build" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Nightly SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
+          if [ -n "${RELEASE_TAG}" ]; then
+            echo "| Release tag | [\`${RELEASE_TAG}\`](https://github.com/pytorch/pytorch/releases/tag/${RELEASE_TAG}) |" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "| Local Image | \`${IMAGE_TAG}\` |" >> $GITHUB_STEP_SUMMARY
           if [ "${{ steps.quay_push.outcome }}" = "success" ]; then
             echo "| Quay Image | \`${QUAY_TAG}\` |" >> $GITHUB_STEP_SUMMARY
@@ -225,25 +284,28 @@ jobs:
           echo "| no_cache | \`${NO_CACHE}\` |" >> $GITHUB_STEP_SUMMARY
 
       - name: Report to CRCR
-        if: ${{ always() && job.status == 'success' && (github.event_name == 'schedule' || inputs.forward_to_hud) }}
+        if: ${{ always() && job.status == 'success' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
         continue-on-error: true
         uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
         with:
           status: completed
           conclusion: ${{ job.status }}
           delivery-id: ${{ needs.resolve-source.outputs.sha }}
-          event-type: nightly
+          event-type: ${{ needs.resolve-source.outputs.event_type }}
+          release-tag: ${{ needs.resolve-source.outputs.release_tag }}
           job-name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / build"
 
   cpu-build:
     name: "linux-rhel9.8-cpu-py3.12-x86_64 / build"
     needs: resolve-source
-    if: ${{ github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cpu' || inputs.run_scope == 'cpu-build-only' }}
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.run_scope == 'all' || inputs.run_scope == 'cpu' || inputs.run_scope == 'cpu-build-only' }}
     runs-on: linux.rhel96-cpu
     timeout-minutes: 600
     outputs:
       sha: ${{ needs.resolve-source.outputs.sha }}
       prev_sha: ${{ needs.resolve-source.outputs.prev_sha }}
+      event_type: ${{ needs.resolve-source.outputs.event_type }}
+      release_tag: ${{ needs.resolve-source.outputs.release_tag }}
       image_tag: ${{ needs.resolve-source.outputs.cpu_image_tag }}
       quay_tag: ${{ needs.resolve-source.outputs.cpu_quay_tag }}
       image_pushed: ${{ steps.image_publish.outputs.pushed }}
@@ -263,7 +325,7 @@ jobs:
           PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
           SUBSCRIPTION_KEY: ${{ secrets.RHEL_SUBSCRIPTION_ACTIVATION_KEY }}
           SUBSCRIPTION_ORG: ${{ secrets.RHEL_SUBSCRIPTION_ORG_ID }}
-          NO_CACHE: ${{ github.event_name == 'schedule' || inputs.no_cache }}
+          NO_CACHE: ${{ github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.no_cache }}
         run: |
           umask 077
           KEY_FILE=$(mktemp)
@@ -292,6 +354,17 @@ jobs:
             "${BUILD_ARGS[@]}" \
             --tag "${IMAGE_TAG}" \
             .
+
+      - name: Verify built source
+        env:
+          IMAGE_TAG: ${{ needs.resolve-source.outputs.cpu_image_tag }}
+          PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
+        run: |
+          BUILT_SHA=$(podman run --rm --entrypoint bash "${IMAGE_TAG}" -c 'git -C /pytorch rev-parse HEAD')
+          if [ "$BUILT_SHA" != "$PYTORCH_SHA" ]; then
+            echo "::error::Built source SHA ${BUILT_SHA} does not match ${PYTORCH_SHA}"
+            exit 1
+          fi
 
       - name: Verify CPU-only build
         env:
@@ -332,14 +405,18 @@ jobs:
           IMAGE_TAG: ${{ needs.resolve-source.outputs.cpu_image_tag }}
           QUAY_TAG: ${{ needs.resolve-source.outputs.cpu_quay_tag }}
           PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
+          RELEASE_TAG: ${{ needs.resolve-source.outputs.release_tag }}
           IMAGE_PUSHED: ${{ steps.image_publish.outputs.pushed }}
-          NO_CACHE: ${{ github.event_name == 'schedule' || inputs.no_cache }}
+          NO_CACHE: ${{ github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.no_cache }}
         run: |
-          echo "## CRCR Nightly: RHEL 9.8 — CPU Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "## CRCR RHEL: RHEL 9.8 — CPU Build" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "| Property | Value |" >> "$GITHUB_STEP_SUMMARY"
           echo "|----------|-------|" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Nightly SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Source SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "${RELEASE_TAG}" ]; then
+            echo "| Release tag | [\`${RELEASE_TAG}\`](https://github.com/pytorch/pytorch/releases/tag/${RELEASE_TAG}) |" >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "| Local Image | \`${IMAGE_TAG}\` |" >> "$GITHUB_STEP_SUMMARY"
           if [ "${IMAGE_PUSHED}" = "true" ]; then
             echo "| Quay Image | \`${QUAY_TAG}\` |" >> "$GITHUB_STEP_SUMMARY"
@@ -350,20 +427,21 @@ jobs:
           echo "| no_cache | \`${NO_CACHE}\` |" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Report to CRCR
-        if: ${{ always() && job.status == 'success' && (github.event_name == 'schedule' || inputs.forward_to_hud) }}
+        if: ${{ always() && job.status == 'success' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
         continue-on-error: true
         uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
         with:
           status: completed
           conclusion: ${{ job.status }}
           delivery-id: ${{ needs.resolve-source.outputs.sha }}
-          event-type: nightly
+          event-type: ${{ needs.resolve-source.outputs.event_type }}
+          release-tag: ${{ needs.resolve-source.outputs.release_tag }}
           job-name: "linux-rhel9.8-cpu-py3.12-x86_64 / build"
 
   determine-cpu-tests:
     name: "linux-rhel9.8-cpu-py3.12-x86_64 / determine-tests"
     needs: cpu-build
-    if: ${{ !cancelled() && needs.cpu-build.result == 'success' && (github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cpu') }}
+    if: ${{ !cancelled() && needs.cpu-build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.run_scope == 'all' || inputs.run_scope == 'cpu') }}
     runs-on: linux.rhel96-cpu
     timeout-minutes: 600
     outputs:
@@ -443,7 +521,7 @@ jobs:
 
       - name: Determination summary
         run: |
-          echo "## CRCR Nightly: CPU Test Determination" >> $GITHUB_STEP_SUMMARY
+          echo "## CRCR RHEL: CPU Test Determination" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
@@ -456,7 +534,7 @@ jobs:
   determine-cuda-tests:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / determine-tests"
     needs: build
-    if: ${{ !cancelled() && needs.build.result == 'success' && (github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cuda') }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.run_scope == 'all' || inputs.run_scope == 'cuda') }}
     runs-on: linux.rhel96
     timeout-minutes: 600
     outputs:
@@ -572,7 +650,7 @@ jobs:
           SGPU_B64: ${{ steps.resolve.outputs.sgpu_tests }}
           MGPU_B64: ${{ steps.resolve.outputs.mgpu_tests }}
         run: |
-          echo "## CRCR Nightly: Test Determination" >> $GITHUB_STEP_SUMMARY
+          echo "## CRCR RHEL: Test Determination" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
@@ -590,7 +668,7 @@ jobs:
   cpu-tests:
     name: "linux-rhel9.8-cpu-py3.12-x86_64 / test (cpu, linux.rhel96-cpu)"
     needs: [cpu-build, determine-cpu-tests]
-    if: ${{ !cancelled() && needs.cpu-build.result == 'success' && needs.determine-cpu-tests.result == 'success' && (github.event_name == 'schedule' || inputs.run_scope == 'all' || inputs.run_scope == 'cpu') }}
+    if: ${{ !cancelled() && needs.cpu-build.result == 'success' && needs.determine-cpu-tests.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.run_scope == 'all' || inputs.run_scope == 'cpu') }}
     runs-on: linux.rhel96-cpu
     timeout-minutes: 1440
     env:
@@ -724,11 +802,11 @@ jobs:
         env:
           ERRORS_OUTPUT: ${{ steps.cpu_run.outputs.errors }}
         run: |
-          echo "## CRCR Nightly: RHEL 9.8 — CPU Tests" >> $GITHUB_STEP_SUMMARY
+          echo "## CRCR RHEL: RHEL 9.8 — CPU Tests" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Nightly SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
           echo "| Test tier | \`${TEST_TIER}\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Commands | ${{ needs.determine-cpu-tests.outputs.cpu_count || '0' }} |" >> $GITHUB_STEP_SUMMARY
           FAILED="${{ steps.cpu_run.outputs.failed || '0' }}"
@@ -760,21 +838,22 @@ jobs:
           fi
 
       - name: Report to CRCR
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.forward_to_hud) }}
+        if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
         continue-on-error: true
         uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
         with:
           status: completed
           conclusion: ${{ steps.conclusion.outputs.value }}
           delivery-id: ${{ needs.cpu-build.outputs.sha }}
-          event-type: nightly
+          event-type: ${{ needs.cpu-build.outputs.event_type }}
+          release-tag: ${{ needs.cpu-build.outputs.release_tag }}
           job-name: "linux-rhel9.8-cpu-py3.12-x86_64 / test (cpu, linux.rhel96-cpu)"
 
 
   inductor-tests:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (inductor, linux.rhel96)"
     needs: [build, determine-cuda-tests]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (github.event_name == 'schedule' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'inductor'))) }}
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'inductor'))) }}
     runs-on: linux.rhel96
     timeout-minutes: 1440
     env:
@@ -858,11 +937,11 @@ jobs:
         env:
           ERRORS_OUTPUT: ${{ steps.inductor_run.outputs.errors }}
         run: |
-          echo "## CRCR Nightly: RHEL 9.8 + CUDA 13.2 — Inductor Tests" >> $GITHUB_STEP_SUMMARY
+          echo "## CRCR RHEL: RHEL 9.8 + CUDA 13.2 — Inductor Tests" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Nightly SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
           FAILED="${{ steps.inductor_run.outputs.failed || '0' }}"
           echo "| Passed | ${{ steps.inductor_run.outputs.passed || '—' }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Failed | ${FAILED} |" >> $GITHUB_STEP_SUMMARY
@@ -892,21 +971,22 @@ jobs:
           fi
 
       - name: Report to CRCR
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.forward_to_hud) }}
+        if: ${{ always() && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
         continue-on-error: true
         uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
         with:
           status: completed
           conclusion: ${{ steps.conclusion.outputs.value }}
           delivery-id: ${{ needs.build.outputs.sha }}
-          event-type: nightly
+          event-type: ${{ needs.build.outputs.event_type }}
+          release-tag: ${{ needs.build.outputs.release_tag }}
           job-name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (inductor, linux.rhel96)"
 
 
   sgpu-tests:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (sgpu, linux.rhel96)"
     needs: [build, determine-cuda-tests, inductor-tests]
-    if: ${{ always() && !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (needs.inductor-tests.result == 'success' || needs.inductor-tests.result == 'skipped') && (github.event_name == 'schedule' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'sgpu'))) }}
+    if: ${{ always() && !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (needs.inductor-tests.result == 'success' || needs.inductor-tests.result == 'skipped') && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'sgpu'))) }}
     runs-on: linux.rhel96
     timeout-minutes: 1440
     env:
@@ -1006,11 +1086,11 @@ jobs:
         env:
           ERRORS_OUTPUT: ${{ steps.sgpu_run.outputs.errors }}
         run: |
-          echo "## CRCR Nightly: RHEL 9.8 + CUDA 13.2 — Single-GPU Tests" >> $GITHUB_STEP_SUMMARY
+          echo "## CRCR RHEL: RHEL 9.8 + CUDA 13.2 — Single-GPU Tests" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Nightly SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
           echo "| GPUs | ${{ steps.gpu_check.outputs.gpu_count }} |" >> $GITHUB_STEP_SUMMARY
           FAILED="${{ steps.sgpu_run.outputs.failed || '0' }}"
           echo "| Passed | ${{ steps.sgpu_run.outputs.passed || '—' }} |" >> $GITHUB_STEP_SUMMARY
@@ -1043,21 +1123,22 @@ jobs:
           fi
 
       - name: Report to CRCR
-        if: ${{ always() && steps.gpu_check.outputs.gpu_available == 'true' && (github.event_name == 'schedule' || inputs.forward_to_hud) }}
+        if: ${{ always() && steps.gpu_check.outputs.gpu_available == 'true' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
         continue-on-error: true
         uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
         with:
           status: completed
           conclusion: ${{ steps.conclusion.outputs.value }}
           delivery-id: ${{ needs.build.outputs.sha }}
-          event-type: nightly
+          event-type: ${{ needs.build.outputs.event_type }}
+          release-tag: ${{ needs.build.outputs.release_tag }}
           job-name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (sgpu, linux.rhel96)"
 
 
   mgpu-tests:
     name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (mgpu, linux.rhel96)"
     needs: [build, determine-cuda-tests, sgpu-tests]
-    if: ${{ always() && !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (needs.sgpu-tests.result == 'success' || needs.sgpu-tests.result == 'skipped') && (github.event_name == 'schedule' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'mgpu'))) }}
+    if: ${{ always() && !cancelled() && needs.build.result == 'success' && needs.determine-cuda-tests.result == 'success' && (needs.sgpu-tests.result == 'success' || needs.sgpu-tests.result == 'skipped') && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || ((inputs.run_scope == 'all' || inputs.run_scope == 'cuda') && (inputs.test_categories == 'all' || inputs.test_categories == 'mgpu'))) }}
     runs-on: linux.rhel96
     timeout-minutes: 1440
     env:
@@ -1166,11 +1247,11 @@ jobs:
         env:
           ERRORS_OUTPUT: ${{ steps.mgpu_run.outputs.errors }}
         run: |
-          echo "## CRCR Nightly: RHEL 9.8 + CUDA 13.2 — Multi-GPU Tests" >> $GITHUB_STEP_SUMMARY
+          echo "## CRCR RHEL: RHEL 9.8 + CUDA 13.2 — Multi-GPU Tests" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| Property | Value |" >> $GITHUB_STEP_SUMMARY
           echo "|----------|-------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Nightly SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Source SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |" >> $GITHUB_STEP_SUMMARY
           echo "| GPUs | ${{ steps.gpu_check.outputs.gpu_count }} |" >> $GITHUB_STEP_SUMMARY
           FAILED="${{ steps.mgpu_run.outputs.failed || '0' }}"
           echo "| Passed | ${{ steps.mgpu_run.outputs.passed || '—' }} |" >> $GITHUB_STEP_SUMMARY
@@ -1203,12 +1284,13 @@ jobs:
           fi
 
       - name: Report to CRCR
-        if: ${{ always() && steps.gpu_check.outputs.mgpu_available == 'true' && (github.event_name == 'schedule' || inputs.forward_to_hud) }}
+        if: ${{ always() && steps.gpu_check.outputs.mgpu_available == 'true' && (github.event_name == 'schedule' || github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
         continue-on-error: true
         uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
         with:
           status: completed
           conclusion: ${{ steps.conclusion.outputs.value }}
           delivery-id: ${{ needs.build.outputs.sha }}
-          event-type: nightly
+          event-type: ${{ needs.build.outputs.event_type }}
+          release-tag: ${{ needs.build.outputs.release_tag }}
           job-name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / test (mgpu, linux.rhel96)"
