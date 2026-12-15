@@ -1,0 +1,317 @@
+name: "CRCR Release: RHEL 9.8 + CUDA 13.2 Build & Test"
+
+# Release validation is independent from the nightly pipeline: it receives a
+# trusted release tag/SHA pair and reports release-scoped CRCR results.
+on:
+  repository_dispatch:
+    types: [release]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "PyTorch release tag to validate (for example v2.16.0-rc3)"
+        required: true
+        type: string
+      source_sha:
+        description: "Full PyTorch source SHA expected for the release tag"
+        required: true
+        type: string
+      no_cache:
+        description: "Force a clean image build"
+        required: false
+        type: boolean
+        default: true
+      forward_to_hud:
+        description: "Forward this manual validation result to the release HUD"
+        required: false
+        type: boolean
+        default: false
+
+run-name: >-
+  [Release] RHEL 9.8 + CUDA 13.2 @ ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.release_tag || inputs.release_tag }}${{ github.event_name == 'workflow_dispatch' && !inputs.forward_to_hud && ' [HUD off]' || '' }}
+
+env:
+  UPSTREAM_REPO: pytorch/pytorch
+  QUAY_REGISTRY: quay.io/aipcc/pytorch
+  RHEL_OS_VERSION: "9.8"
+  CUDA_VERSION: "13-2"
+  CUDA_TAG: "13_2"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  resolve-source:
+    name: "release / resolve source"
+    runs-on: linux.rhel96
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      release_tag: ${{ steps.source.outputs.release_tag }}
+      image_tag: ${{ steps.source.outputs.image_tag }}
+      quay_tag: ${{ steps.source.outputs.quay_tag }}
+    steps:
+      - name: Verify release tag and source checkout
+        id: source
+        env:
+          DISPATCHED_SHA: ${{ github.event.client_payload.delivery_id }}
+          DISPATCHED_TAG: ${{ github.event.client_payload.release_tag }}
+          INPUT_SHA: ${{ inputs.source_sha }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
+            SOURCE_SHA="$DISPATCHED_SHA"
+            RELEASE_TAG="$DISPATCHED_TAG"
+          else
+            SOURCE_SHA="$INPUT_SHA"
+            RELEASE_TAG="$INPUT_TAG"
+          fi
+
+          if ! [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::A release validation requires a 40-character PyTorch SHA"
+            exit 1
+          fi
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]]; then
+            echo "::error::A release validation requires a vX.Y.Z or vX.Y.Z-rcN tag"
+            exit 1
+          fi
+
+          TAG_REFS=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}" || true)
+          TAG_SHA=$(echo "$TAG_REFS" | awk -v tag="$RELEASE_TAG" '
+            $2 == "refs/tags/" tag "^{}" { print $1; found = 1; exit }
+            $2 == "refs/tags/" tag { sha = $1 }
+            END { if (!found && sha != "") print sha }
+          ')
+          if [ -z "$TAG_SHA" ]; then
+            echo "::error::Could not resolve ${RELEASE_TAG} in ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          if [ "$TAG_SHA" != "$SOURCE_SHA" ]; then
+            echo "::error::Release tag ${RELEASE_TAG} resolves to ${TAG_SHA}, not ${SOURCE_SHA}"
+            exit 1
+          fi
+
+          SOURCE_DIR=$(mktemp -d)
+          trap 'rm -rf "$SOURCE_DIR"' EXIT
+          git init -q "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" remote add origin "https://github.com/${UPSTREAM_REPO}.git"
+          git -C "$SOURCE_DIR" fetch --depth=1 origin "refs/tags/${RELEASE_TAG}"
+          git -C "$SOURCE_DIR" checkout --detach -q FETCH_HEAD
+          BUILT_SHA=$(git -C "$SOURCE_DIR" rev-parse HEAD)
+          if [ "$BUILT_SHA" != "$SOURCE_SHA" ]; then
+            echo "::error::Checked-out source SHA ${BUILT_SHA} does not match ${SOURCE_SHA}"
+            exit 1
+          fi
+
+          TAG_SLUG=${RELEASE_TAG#v}
+          TAG_SLUG=${TAG_SLUG//./_}
+          TAG_SLUG=${TAG_SLUG//-/_}
+          SHORT_SHA=${BUILT_SHA:0:7}
+          echo "sha=${BUILT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=rhel9_8_cuda13_2-pytorch-release:${BUILT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "quay_tag=${QUAY_REGISTRY}:rhel9_8_pytorch_release_${TAG_SLUG}_git${SHORT_SHA}_cuda${CUDA_TAG}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## CRCR Release Source Resolution"
+            echo
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| Release tag | [\`${RELEASE_TAG}\`](https://github.com/${UPSTREAM_REPO}/releases/tag/${RELEASE_TAG}) |"
+            echo "| Source SHA | [\`${BUILT_SHA}\`](https://github.com/${UPSTREAM_REPO}/commit/${BUILT_SHA}) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / release build"
+    needs: resolve-source
+    runs-on: linux.rhel96
+    timeout-minutes: 600
+    outputs:
+      image_tag: ${{ needs.resolve-source.outputs.image_tag }}
+      quay_tag: ${{ needs.resolve-source.outputs.quay_tag }}
+    steps:
+      - name: Checkout CI repo
+        uses: actions/checkout@v4
+
+      - name: Log in to Quay.io
+        env:
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: echo "$QUAY_PASSWORD" | podman login quay.io -u "$QUAY_USERNAME" --password-stdin
+
+      - name: Build release container image
+        env:
+          IMAGE_TAG: ${{ needs.resolve-source.outputs.image_tag }}
+          PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
+          SUBSCRIPTION_KEY: ${{ secrets.RHEL_SUBSCRIPTION_ACTIVATION_KEY }}
+          SUBSCRIPTION_ORG: ${{ secrets.RHEL_SUBSCRIPTION_ORG_ID }}
+          NO_CACHE: ${{ github.event_name == 'repository_dispatch' || inputs.no_cache }}
+        run: |
+          umask 077
+          KEY_FILE=$(mktemp)
+          ORG_FILE=$(mktemp)
+          cleanup() { rm -f "$KEY_FILE" "$ORG_FILE"; }
+          trap cleanup EXIT
+          printf '%s' "$SUBSCRIPTION_KEY" > "$KEY_FILE"
+          printf '%s' "$SUBSCRIPTION_ORG" > "$ORG_FILE"
+
+          BUILD_ARGS=(
+            --file docker/Dockerfile.rhel9
+            --build-arg COMMIT_HASH="$PYTORCH_SHA"
+            --build-arg ENABLE_SUBSCRIPTION=true
+            --build-arg RHEL_OS_VERSION="$RHEL_OS_VERSION"
+            --build-arg CUDA_VERSION="$CUDA_VERSION"
+            --secret id=subscription_key,src="$KEY_FILE"
+            --secret id=subscription_org,src="$ORG_FILE"
+          )
+          if [ "$NO_CACHE" = "true" ]; then
+            BUILD_ARGS+=(--no-cache)
+          fi
+          podman build "${BUILD_ARGS[@]}" --tag "$IMAGE_TAG" .
+
+      - name: Push release image to Quay.io
+        env:
+          IMAGE_TAG: ${{ needs.resolve-source.outputs.image_tag }}
+          QUAY_TAG: ${{ needs.resolve-source.outputs.quay_tag }}
+        run: |
+          podman tag "$IMAGE_TAG" "$QUAY_TAG"
+          podman push "$QUAY_TAG"
+
+      - name: Build summary
+        if: always()
+        env:
+          PYTORCH_SHA: ${{ needs.resolve-source.outputs.sha }}
+          RELEASE_TAG: ${{ needs.resolve-source.outputs.release_tag }}
+          IMAGE_TAG: ${{ needs.resolve-source.outputs.image_tag }}
+          QUAY_TAG: ${{ needs.resolve-source.outputs.quay_tag }}
+          NO_CACHE: ${{ github.event_name == 'repository_dispatch' || inputs.no_cache }}
+        run: |
+          {
+            echo "## CRCR Release: RHEL 9.8 + CUDA 13.2 — Build"
+            echo
+            echo "| Property | Value |"
+            echo "|----------|-------|"
+            echo "| Release tag | \`${RELEASE_TAG}\` |"
+            echo "| Source SHA | [\`${PYTORCH_SHA}\`](https://github.com/pytorch/pytorch/commit/${PYTORCH_SHA}) |"
+            echo "| Image | \`${IMAGE_TAG}\` |"
+            echo "| Quay image | \`${QUAY_TAG}\` |"
+            echo "| no_cache | \`${NO_CACHE}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report build to CRCR
+        if: ${{ always() && (github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
+        continue-on-error: true
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+        with:
+          status: completed
+          conclusion: ${{ job.status }}
+          delivery-id: ${{ needs.resolve-source.outputs.sha }}
+          event-type: release
+          release-tag: ${{ needs.resolve-source.outputs.release_tag }}
+          job-name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / release build"
+
+  release-tests:
+    name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / release critical tests"
+    needs: [resolve-source, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: linux.rhel96
+    timeout-minutes: 1440
+    steps:
+      - name: Checkout CI repo
+        uses: actions/checkout@v4
+
+      - name: Restore release image
+        env:
+          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+          QUAY_TAG: ${{ needs.build.outputs.quay_tag }}
+          QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
+          QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+        run: |
+          if ! podman image exists "$IMAGE_TAG"; then
+            echo "$QUAY_PASSWORD" | podman login quay.io -u "$QUAY_USERNAME" --password-stdin
+            podman pull "$QUAY_TAG"
+            podman tag "$QUAY_TAG" "$IMAGE_TAG"
+          fi
+
+      - name: Run release critical tests
+        id: tests
+        continue-on-error: true
+        env:
+          IMAGE_TAG: ${{ needs.build.outputs.image_tag }}
+        run: |
+          LOG=/tmp/release_critical_tests.log
+          if ! nvidia-smi -L 2>&1 | tee "$LOG"; then
+            echo "::error::Release validation requires an NVIDIA GPU runner"
+            echo "passed=0" >> "$GITHUB_OUTPUT"
+            echo "failed=1" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          GPU_COUNT=$(nvidia-smi -L | wc -l)
+          if [ "$GPU_COUNT" -lt 2 ]; then
+            echo "::error::Release validation requires at least two GPUs for the critical distributed suite" | tee -a "$LOG"
+            echo "passed=0" >> "$GITHUB_OUTPUT"
+            echo "failed=1" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          for category in cpu inductor sgpu mgpu; do
+            python3 scripts/test_config.py "$category" --critical --commands-only
+          done | awk '!seen[$0]++' > /tmp/release_critical_commands.txt
+          podman run --rm --device nvidia.com/gpu=all \
+            --pids-limit=-1 \
+            -e CONTINUE_THROUGH_ERROR=True \
+            -e OMP_NUM_THREADS=8 \
+            -e MKL_NUM_THREADS=8 \
+            -v /tmp/release_critical_commands.txt:/tmp/test_commands.txt:ro \
+            "$IMAGE_TAG" bash -c '
+              source /miniconda/etc/profile.d/conda.sh && conda activate cuda_torch_build
+              cd /pytorch
+              PASSED=0; FAILED=0
+              while IFS= read -r cmd; do
+                [ -z "$cmd" ] && continue
+                echo "Running: $cmd"
+                echo "$cmd" > /tmp/_run.sh
+                if timeout 7200 bash /tmp/_run.sh; then
+                  PASSED=$((PASSED + 1))
+                else
+                  FAILED=$((FAILED + 1))
+                  echo "FAIL: $cmd"
+                fi
+              done < /tmp/test_commands.txt
+              echo "PASSED=${PASSED}"
+              echo "FAILED=${FAILED}"
+              [ "$FAILED" -eq 0 ]
+            ' 2>&1 | tee -a "$LOG" || true
+          PASSED=$(grep '^PASSED=' "$LOG" | tail -1 | cut -d= -f2)
+          FAILED=$(grep '^FAILED=' "$LOG" | tail -1 | cut -d= -f2)
+          if [ -z "$PASSED" ] || [ -z "$FAILED" ]; then
+            echo "::error::The release test harness did not produce a summary"
+            PASSED=0
+            FAILED=1
+          fi
+          echo "passed=${PASSED}" >> "$GITHUB_OUTPUT"
+          echo "failed=${FAILED}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload release test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-critical-tests
+          path: /tmp/release_critical_tests.log
+          if-no-files-found: warn
+
+      - name: Report tests to CRCR
+        if: ${{ always() && (github.event_name == 'repository_dispatch' || inputs.forward_to_hud) }}
+        continue-on-error: true
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@main
+        with:
+          status: completed
+          conclusion: ${{ steps.tests.outputs.failed == '0' && 'success' || 'failure' }}
+          delivery-id: ${{ needs.resolve-source.outputs.sha }}
+          event-type: release
+          release-tag: ${{ needs.resolve-source.outputs.release_tag }}
+          test-results: '{"passed":${{ steps.tests.outputs.passed || 0 }},"failed":${{ steps.tests.outputs.failed || 0 }},"skipped":0}'
+          job-name: "linux-rhel9.8-cuda13.2-py3.12-gcc11-x86_64 / release critical tests"
+
+      - name: Fail job if release tests failed
+        if: always() && steps.tests.outputs.failed != '0'
+        run: exit 1
