@@ -16,6 +16,10 @@ pytorch/pytorch
   │                                           ├─ Determines CPU and CUDA test lists independently
   │                                           └─ Reports CPU and CUDA test stages to CRCR/HUD
   │
+  ├─ release/RC tag ──▶ repository_dispatch (via CRCR) ──▶ crcr-release-validation.yml
+  │                                                       │
+  │                                                       └─ Verifies the tag and checked-out source SHA
+  │
   └─ nightly SHA ──▶ workflow_dispatch ──▶ crcr-nightly-rocm.yml [manual, ROCm]
                                               │
                                               ├─ Builds PyTorch in RHEL 9.6 ROCm container
@@ -36,10 +40,9 @@ pytorch/pytorch
 
 ## Workflows
 
-### `crcr-nightly.yml` — Nightly and Release RHEL 9.8 + CUDA 13.2 Build & Test (Active)
+### `crcr-nightly.yml` — Nightly RHEL 9.8 + CUDA 13.2 Build & Test (Active)
 
-Runs daily at 08:30 UTC via cron, manually via `workflow_dispatch`, or from an
-upstream CRCR `release` dispatch.
+Runs daily at 08:30 UTC via cron, or manually via `workflow_dispatch`.
 
 **Pipeline:** CPU and CUDA builds start in parallel. Their determination and test branches are independent:
 
@@ -71,14 +74,17 @@ The workflow can be triggered manually from the Actions tab.
 
 Cron-triggered runs always execute all stages, force `podman --no-cache` for both builds, and forward results to HUD. Manual results are forwarded by default; deselect `forward_to_hud` to keep a validation run out of HUD. The run title displays a non-default scope or cache mode.
 
-#### Release Dispatch
+### `crcr-release-validation.yml` — Release Dispatch Validation
 
-When PyTorch dispatches a `release` event, the workflow requires both the
-release tag and the 40-character source SHA. Before either image build starts,
-it resolves the tag in `pytorch/pytorch` and fails unless it points to that exact
-SHA. Release runs execute the full CPU and CUDA matrix with uncached image
-builds, verify the source checked out in each image, and report the same SHA
-and release tag back to CRCR as `event-type: release`.
+This separate workflow validates the CRCR release-dispatch contract without
+changing the production nightly matrix. It accepts a `release` repository
+dispatch or a manual tag/SHA pair, confirms that the PyTorch tag resolves to
+the requested 40-character SHA, checks out that exact source revision, and can
+report the verified identity to the release HUD.
+
+Manual runs keep HUD forwarding off by default. This workflow does not build or
+test PyTorch; it is an isolated receiver validation step before a future
+release-specific build-and-test pipeline is enabled.
 
 #### Build (`linux.rhel96`, 10h timeout)
 - Fetches the two most recent commits from `pytorch/pytorch`'s `nightly` branch
@@ -196,10 +202,7 @@ Currently at **L2** — nightly builds and tests run daily, with results reporte
 
 ### HUD Reporting
 
-Each job sends a `completed` callback to the PyTorch CRCR relay with
-`delivery-id` set to the verified `pytorch/pytorch` source SHA. Scheduled runs
-use `event-type: nightly`; release dispatches use `event-type: release` and
-include the verified release tag. The following job names appear on HUD:
+Each job in the nightly pipeline sends a `completed` callback to the PyTorch CRCR relay with `event-type: nightly` and `delivery-id` set to the resolved pytorch/pytorch source SHA. The following job names appear on HUD:
 
 | Job | HUD `job-name` |
 |-----|----------------|
