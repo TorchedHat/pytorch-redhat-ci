@@ -1,8 +1,6 @@
 name: "CRCR Release: Source Validation"
 
 on:
-  repository_dispatch:
-    types: [release]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -20,7 +18,7 @@ on:
         default: false
 
 run-name: >-
-  [Release validation] ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.release_tag || inputs.release_tag }} @ ${{ github.event_name == 'repository_dispatch' && github.event.client_payload.delivery_id || inputs.source_sha }}${{ github.event_name == 'workflow_dispatch' && !inputs.forward_to_hud && ' [HUD off]' || '' }}
+  [Release source validation] ${{ inputs.release_tag }} @ ${{ inputs.source_sha }}${{ !inputs.forward_to_hud && ' [HUD off]' || '' }}
 
 permissions:
   contents: read
@@ -39,21 +37,13 @@ jobs:
       - name: Verify release tag and source checkout
         id: source
         env:
-          DISPATCHED_SHA: ${{ github.event.client_payload.delivery_id }}
-          DISPATCHED_TAG: ${{ github.event.client_payload.release_tag }}
           INPUT_SHA: ${{ inputs.source_sha }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_FORWARD_TO_HUD: ${{ inputs.forward_to_hud }}
         run: |
-          if [ "${{ github.event_name }}" = "repository_dispatch" ]; then
-            SOURCE_SHA="$DISPATCHED_SHA"
-            RELEASE_TAG="$DISPATCHED_TAG"
-            FORWARD_TO_HUD=true
-          else
-            SOURCE_SHA="$INPUT_SHA"
-            RELEASE_TAG="$INPUT_TAG"
-            FORWARD_TO_HUD="$INPUT_FORWARD_TO_HUD"
-          fi
+          SOURCE_SHA="$INPUT_SHA"
+          RELEASE_TAG="$INPUT_TAG"
+          FORWARD_TO_HUD="$INPUT_FORWARD_TO_HUD"
 
           if ! [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
             echo "::error::A release validation requires a 40-character PyTorch SHA"
@@ -110,7 +100,7 @@ jobs:
   report-release-validation:
     name: "release / report source validation"
     needs: validate-release-source
-    if: ${{ !cancelled() && needs.validate-release-source.result == 'success' && (github.event_name == 'repository_dispatch' || needs.validate-release-source.outputs.forward_to_hud == 'true') }}
+    if: ${{ !cancelled() && needs.validate-release-source.result == 'success' && needs.validate-release-source.outputs.forward_to_hud == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
