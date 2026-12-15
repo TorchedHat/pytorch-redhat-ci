@@ -89,16 +89,6 @@ automatically; a manual run requires a tag/SHA pair and keeps HUD forwarding
 off by default. The workflow does not modify the nightly workflow or reuse a
 nightly callback as release evidence.
 
-### `crcr-release-validation.yml` — Manual Source Validation
-
-This workflow is a manual diagnostic for the source-identity check used by the
-release pipeline. It confirms that a PyTorch tag resolves to the requested
-40-character SHA and checks out that exact revision.
-
-Manual runs keep HUD forwarding off by default. This workflow does not build or
-test PyTorch and no longer consumes CRCR `release` dispatches; use
-`crcr-release-build-test.yml` for release evidence.
-
 ### Nightly Pipeline Details
 
 #### Build (`linux.rhel96`, 10h timeout)
