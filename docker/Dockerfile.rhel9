@@ -102,6 +102,7 @@ RUN mkdir -p /tmp/ci_commit_pins && \
     curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/.ci/docker/common/install_nccl.sh -o /tmp/install_nccl.sh && \
     curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/.ci/docker/common/install_cusparselt.sh -o /tmp/install_cusparselt.sh && \
     curl -fsSL https://raw.githubusercontent.com/pytorch/pytorch/main/.ci/docker/ci_commit_pins/nccl.txt -o /tmp/ci_commit_pins/nccl.txt && \
+    sed -i 's/tar xf/tar --no-same-owner -xf/g' /tmp/install_cuda.sh /tmp/install_cusparselt.sh && \
     chmod +x /tmp/install_cuda.sh /tmp/install_nccl.sh /tmp/install_cusparselt.sh
 
 WORKDIR /tmp
